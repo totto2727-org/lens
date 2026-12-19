@@ -1,0 +1,241 @@
+// Formal specification of Lens laws (GetPut, PutGet, PutPut) and
+// totto2727/lens JSON path boundary, presence policy, and JsonBuilder atomicity contracts.
+// Mirrors src/lookup.mbt, src/builder.mbt, and src/lens.mbt:
+// - PutGet: setting a value on a non-conflicting path makes get return that value
+// - GetPut: setting the value just read leaves the document unchanged
+// - PutPut: setting v1 then v2 yields the same document state as setting v2 alone
+// - PathConflict: writing through a scalar parent fails without mutating the builder
+// - Presence policies (Required/Nullable/Optional/Nullish) apply only to the leaf;
+//   missing or non-object parents always raise an error
+
+@requirement("REQ-LENS-000", "Lens laws (GetPut, PutGet, PutPut), leaf presence policies, and JsonBuilder path-conflict atomicity")
+spec LensLaws {
+  enum ParentKind {
+    ParentMissing,
+    ParentObject,
+    ParentScalar
+  }
+
+  enum LeafState {
+    LeafMissing,
+    LeafNull,
+    LeafA,
+    LeafB
+  }
+
+  enum Value {
+    ValA,
+    ValB
+  }
+
+  enum PresencePolicy {
+    Required,
+    Nullable,
+    Optional,
+    Nullish
+  }
+
+  enum GetOutcome {
+    GetNone,
+    GetValA,
+    GetValB,
+    GetMissingNone,
+    GetErrParent,
+    GetErrLeaf
+  }
+
+  enum BuildOutcome {
+    BuildIdle,
+    BuildOk,
+    BuildPathConflict
+  }
+
+  state {
+    parent: ParentKind,
+    leaf: LeafState,
+    last_get: GetOutcome,
+    last_policy: PresencePolicy,
+    last_build: BuildOutcome,
+    last_written: Value,
+    has_written: Bool,
+    put_get_ok: Bool,
+    get_put_ok: Bool,
+    put_put_ok: Bool,
+    conflict_preserved_state: Bool
+  }
+
+  init {
+    parent = ParentMissing
+    leaf = LeafMissing
+    last_get = GetNone
+    last_policy = Required
+    last_build = BuildIdle
+    last_written = ValA
+    has_written = false
+    put_get_ok = true
+    get_put_ok = true
+    put_put_ok = true
+    conflict_preserved_state = true
+  }
+
+  @requirement("REQ-LENS-001", "Set a scalar parent to model an existing non-object path conflict target")
+  action set_scalar_parent() {
+    requires parent == ParentMissing
+    parent = ParentScalar
+    leaf = LeafMissing
+    last_get = GetNone
+    last_build = BuildOk
+    has_written = false
+    ensures parent == ParentScalar and leaf == LeafMissing
+  }
+
+  @requirement("REQ-LENS-002", "Write leaf value via JsonBuilder: creates missing parent object, overwrites leaf (PutPut), or raises PathConflict without mutating scalar parent")
+  action set_value(v: Value) {
+    let next_leaf = if v == ValA then LeafA else LeafB
+    if parent == ParentScalar {
+      last_build = BuildPathConflict
+      conflict_preserved_state =(parent == ParentScalar and leaf == LeafMissing)
+    }
+
+    else {
+      parent = ParentObject
+      leaf = next_leaf
+      last_written = v
+      has_written = true
+      last_get = GetNone
+      last_build = BuildOk
+      put_put_ok =((v == ValA and next_leaf == LeafA) or(v == ValB and next_leaf == LeafB))
+    }
+
+    ensures(parent == ParentScalar and last_build == BuildPathConflict) or(parent == ParentObject and last_build == BuildOk)
+  }
+
+  @requirement("REQ-LENS-003", "Write explicit JSON null at the leaf when parent is not a scalar")
+  action set_null() {
+    if parent == ParentScalar {
+      last_build = BuildPathConflict
+      conflict_preserved_state =(parent == ParentScalar and leaf == LeafMissing)
+    }
+
+    else {
+      parent = ParentObject
+      leaf = LeafNull
+      has_written = false
+      last_get = GetNone
+      last_build = BuildOk
+    }
+
+    ensures(parent == ParentScalar and last_build == BuildPathConflict) or(parent == ParentObject and leaf == LeafNull)
+  }
+
+  @requirement("REQ-LENS-004", "Remove leaf and prune empty parent object (JsonBuilder remove semantics)")
+  action remove_leaf() {
+    if parent == ParentObject {
+      parent = ParentMissing
+      leaf = LeafMissing
+      has_written = false
+      last_get = GetNone
+      last_build = BuildOk
+    }
+
+    else {
+      last_build = BuildOk
+    }
+
+    ensures parent != ParentObject
+  }
+
+  @requirement("REQ-LENS-005", "Read leaf under a presence policy; missing/non-object parent always errors, and PutGet holds after set_value")
+  action get_leaf(policy: PresencePolicy) {
+    last_policy = policy
+    if parent != ParentObject {
+      last_get = GetErrParent
+    }
+
+    else {
+      if leaf == LeafA {
+        last_get = GetValA
+        put_get_ok = not has_written or last_written == ValA
+      }
+
+      else {
+        if leaf == LeafB {
+          last_get = GetValB
+          put_get_ok = not has_written or last_written == ValB
+        }
+
+        else {
+          if leaf == LeafNull {
+            if policy == Nullable or policy == Nullish {
+              last_get = GetMissingNone
+            }
+
+            else {
+              last_get = GetErrLeaf
+            }
+          }
+
+          else {
+            if policy == Optional or policy == Nullish {
+              last_get = GetMissingNone
+            }
+
+            else {
+              last_get = GetErrLeaf
+            }
+          }
+        }
+      }
+    }
+
+    ensures last_get != GetNone
+  }
+
+  @requirement("REQ-LENS-006", "GetPut law: writing back the value just read leaves parent and leaf unchanged")
+  action get_put_roundtrip() {
+    requires parent == ParentObject and(last_get == GetValA or last_get == GetValB)
+    let target_leaf = if last_get == GetValA then LeafA else LeafB
+    get_put_ok =(leaf == target_leaf)
+    leaf = target_leaf
+    last_build = BuildOk
+    ensures get_put_ok and parent == ParentObject
+  }
+
+  @requirement("REQ-LENS-INV-001", "Lens laws (PutGet, GetPut, PutPut) always hold")
+  invariant LensLawsHold {
+    put_get_ok and get_put_ok and put_put_ok
+  }
+
+  @requirement("REQ-LENS-INV-002", "PathConflict never mutates a scalar parent into an object or writes a leaf")
+  invariant PathConflictAtomic {
+    conflict_preserved_state and(parent == ParentScalar => leaf == LeafMissing)
+  }
+
+  @requirement("REQ-LENS-INV-003", "Missing or scalar parent never holds a leaf value, and last_get matches the leaf when read")
+  invariant StructuralConsistency {
+    (parent != ParentObject => leaf == LeafMissing) and
+    (has_written =>(parent == ParentObject and((last_written == ValA and leaf == LeafA) or(last_written == ValB and leaf == LeafB)))) and
+    ((last_get == GetValA =>(parent == ParentObject and leaf == LeafA)) and
+    (last_get == GetValB =>(parent == ParentObject and leaf == LeafB)))
+  }
+
+  @requirement("REQ-LENS-002", "PathConflict on scalar parent is reachable")
+  reachable ReachPathConflict {
+    last_build == BuildPathConflict and parent == ParentScalar
+  }
+
+  @requirement("REQ-LENS-005", "Nullish policy accepts null as None without error")
+  reachable ReachNullishNull {
+    last_policy == Nullish and leaf == LeafNull and last_get == GetMissingNone
+  }
+
+  @requirement("REQ-LENS-005", "Optional policy rejects missing parent as parent error")
+  reachable ReachOptionalMissingParentErr {
+    last_policy == Optional and parent == ParentMissing and last_get == GetErrParent
+  }
+
+  @requirement("REQ-LENS-006", "GetPut roundtrip on ValB is reachable")
+  reachable ReachGetPutValB {
+    parent == ParentObject and leaf == LeafB and last_get == GetValB and get_put_ok
+  }
+}
